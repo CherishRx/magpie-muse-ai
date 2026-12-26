@@ -39,4 +39,4 @@
 
 ## 推送状态（2026-12-27）
 
-Cherish 先决定本地 zip 交付、随后同日改口同步到仓库。推送已恢复，但 GitHub App 尚未被授权该仓库，多次推送均 403；需 Cherish 在 GitHub 的 Meta Muse AI App 设置里勾选 magpie-muse-ai 后才能推上去。定时同步每轮最多试推一次并汇报结果，同时打包 zip 交付。
+Cherish 已在 GitHub 授权 Meta Muse AI App 访问本仓库，v1.2.0 Eta 适配已推送到 fork（2026-12-27）。定时同步每 6 小时检查上游、合并、测试全绿后推送 fork 并打包 zip 交付，每次检查都汇报。
