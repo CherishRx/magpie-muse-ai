@@ -180,7 +180,10 @@ test("全链路：只发原话、不返回 tool_calls、finish 恒 stop、旁聊
 
   const cfg = {};
   await plugin.config(cfg);
-  assert.equal(cfg.provider["muse-ai"].models["muse-spark"].tool_call, false);
+  // v1.2.0: tool_call declared true — Eta only declares its tools
+  // when the model says it can call them; chat turns still return
+  // no tool_calls (asserted below).
+  assert.equal(cfg.provider["muse-ai"].models["muse-spark"].tool_call, true);
 
   const res1 = await post(loader, {
     model: "muse-spark",

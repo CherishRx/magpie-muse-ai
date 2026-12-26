@@ -2,12 +2,14 @@
 //
 // Sign-in is password / email-code / pasted Cookie, done by lib/login.mjs;
 // chat runs over the Noise/Hatch protocol in lib/engine.mjs. The loader's
-// fetch answers OpenAI chat-completions calls itself. muse-spark is pure
-// original-words mode (v0.2.27): only the user's latest words go upstream
-// (lib/pure.mjs), upstream Muse works with its own tools in a reused side
-// chat, and the client turn ends when the upstream turn completes. No
-// client system prompt, tool catalogue or history is forwarded, and no
-// tool_calls are returned. No browser.
+// fetch answers OpenAI chat-completions calls itself. muse-spark is
+// hybrid mode: chat turns are pure original-words (only the user's
+// latest words go upstream, lib/pure.mjs; upstream Muse works with its
+// own tools in a reused side chat), work turns inject a tool-bridge
+// protocol and return real tool_calls for whitelisted client tools.
+// Client profile (DSH Go / Eta / generic) is detected from declared
+// tool names, lib/clients.mjs. No client system prompt, tool catalogue
+// or history is forwarded upstream. No browser.
 //
 // Host shapes verified against magpie-core internal/plugin/host.js:
 // - an api method's authorize result is kept as OAuth when it carries
@@ -28,10 +30,11 @@ import { existsSync, readFileSync } from "node:fs"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { Kind, errAuth, errBadRequest, kindOf, retryAfterMsOf } from "./lib/errors.mjs"
-import { declaredTools, dedupeMediaFiles, extractPureTurn, localAuxReply, loopGuardRisk, stripMediaMetadata, weatherCardNote } from "./lib/pure.mjs"
+import { declaredTools, dedupeMediaFiles, etaAuxReply, extractPureTurn, localAuxReply, loopGuardRisk, stripMediaMetadata, weatherCardNote } from "./lib/pure.mjs"
 import { cleanUpstreamText, hasUpstreamWidget, holdFrom } from "./lib/tools.mjs"
 import { fetchUsage } from "./lib/usage.mjs"
-import { BRIDGE_TOOLS, bridgeInstructions, isWorkIntent, parseSkillRequest, parseToolBlock, skillCatalogText, toolResultPrompt } from "./lib/bridge.mjs"
+import { bridgeInstructions, isWorkIntent, parseSkillRequest, parseToolBlock, skillCatalogText, stripBridgeFences, toolResultPrompt } from "./lib/bridge.mjs"
+import { detectProfile } from "./lib/clients.mjs"
 
 const PROVIDER = "muse-ai"
 const MODEL = "muse-spark"
@@ -41,6 +44,16 @@ const MODEL = "muse-spark"
 // by capabilities/modalities output, which routes /v1/videos* here.
 const IMAGE_MODEL = "muse-image"
 const VIDEO_MODEL = "muse-video"
+// Eta's model sync filters out ids containing image/video, so the
+// media models are unreachable there under their DSH ids. Aliases
+// without those marker words route to the same generation paths;
+// the original ids stay for DSH compatibility.
+const IMAGE_ALIAS = "muse-draw"
+const VIDEO_ALIAS = "muse-motion"
+const MEDIA_MODELS = {
+  [IMAGE_MODEL]: "生图", [IMAGE_ALIAS]: "生图",
+  [VIDEO_MODEL]: "生视频", [VIDEO_ALIAS]: "生视频",
+}
 // Placeholder only: the loader fetch answers these calls itself and never
 // sends them to muse.ai. The shape is what the OpenAI-compatible SDK joins
 // "/chat/completions" onto.
@@ -597,11 +610,14 @@ export const MuseAiPlugin = async (input, options) => {
   // `fallbackText` (the same reply built the inline way) for when a
   // tool step fails.
   function buildReply(result, opts = {}) {
+    const profile = opts.profile ?? "generic"
     const raw = typeof result?.text === "string" ? result.text : ""
     let content = cleanUpstreamText(raw)
     const notes = []
     if (hasUpstreamWidget(raw)) {
-      notes.push("（上游给了选项按钮，DSH 里点不了，直接回复你的选择即可。）")
+      notes.push(profile === "dsh"
+        ? "（上游给了选项按钮，DSH 里点不了，直接回复你的选择即可。）"
+        : "（上游给了选项按钮，这里点不了，直接回复你的选择即可。）")
     }
     if (!content && !result?.media?.length) {
       content = "（上游本轮没有给出可显示的文字，请再发一句。）"
@@ -675,9 +691,17 @@ export const MuseAiPlugin = async (input, options) => {
         deliveries.push(delivery)
         entry.shape = "DSH 工具交付（write+present）"
       } else if (remote) {
-        notes.push(file.kind === "image"
-          ? `![图片](${remote})`
-          : `[${label}](${remote})`)
+        // Eta renders video from an eta-video fence and files from
+        // https markdown links; images embed the same everywhere.
+        if (profile === "eta" && file.kind === "video") {
+          notes.push("```eta-video\n"
+            + JSON.stringify({ url: remote, title: label })
+            + `\n\`\`\`\n\n[${label}](${remote})`)
+        } else {
+          notes.push(file.kind === "image"
+            ? `![图片](${remote})`
+            : `[${label}](${remote})`)
+        }
         entry.shape = "远程链接返回"
       } else if (size > 0 && size <= cap && inlineBytes + size <= INLINE_TOTAL_BYTES) {
         // v0.2.33: video/files ride the same text channel as images.
@@ -691,6 +715,13 @@ export const MuseAiPlugin = async (input, options) => {
         } else if (file.kind === "image") {
           inlineNotes.push({ entry, text:
             `![图片](data:${safeMime(file.mime, "image/jpeg")};base64,${Buffer.from(file.data).toString("base64")})` })
+          entry.shape = "正文内嵌返回"
+        } else if (profile === "eta" && file.kind === "video") {
+          inlineNotes.push({ entry, text: "```eta-video\n"
+            + JSON.stringify({
+              url: `data:${safeMime(file.mime, "video/mp4")};base64,${Buffer.from(file.data).toString("base64")}`,
+              title: label,
+            }) + "\n```" })
           entry.shape = "正文内嵌返回"
         } else {
           inlineNotes.push({ entry, text:
@@ -777,7 +808,8 @@ export const MuseAiPlugin = async (input, options) => {
       .filter((name) => name && !/\.(png|jpe?g|webp|gif|mp4|webm|mov)$/i.test(name)
         && !fetchedNames.has(name))
     if (fileNames.length) {
-      notes.push(`（上游生成的文件 ${[...new Set(fileNames)].join("、")} 未传回 DSH，可在 Muse app 的对应旁聊里下载。）`)
+      const where = profile === "dsh" ? "DSH" : profile === "eta" ? "Eta" : "客户端"
+      notes.push(`（上游生成的文件 ${[...new Set(fileNames)].join("、")} 未传回 ${where}，可在 Muse app 的对应旁聊里下载。）`)
     }
     if (result?.approvalsDenied > 0) {
       notes.push(`（上游有 ${result.approvalsDenied} 个操作审批被自动拒绝，相关操作未执行。）`)
@@ -854,17 +886,23 @@ export const MuseAiPlugin = async (input, options) => {
         } else break
       }
       const toolNames = new Set(declared.map((t) => t.name))
+      const profile = detectProfile(declared)
       const reply = buildReply({ ...result, text }, {
-        toolDeliver: toolNames.has("present") && toolNames.has("write"),
+        profile: profile.id,
+        // write+present delivery is a DSH-shaped path; Eta has no
+        // such tools and its profile switches it off explicitly.
+        toolDeliver: profile.toolDeliver
+          && toolNames.has("present") && toolNames.has("write"),
       })
       for (const key of turn.registerKeys(reply.text)) {
         rememberSideChat(account.id, key, result?.sessionId || sessionId)
       }
       // Weather card (v0.2.37): append a dsh-ui card built locally
       // from the upstream weather text, after registerKey so it
-      // never disturbs the side-chat fingerprint.
+      // never disturbs the side-chat fingerprint. DSH only — Eta
+      // and generic clients get the plain weather text.
       reply.sessionId = result?.sessionId || sessionId
-      const card = weatherCardNote(turn.prompt, text)
+      const card = profile.weatherCard ? weatherCardNote(turn.prompt, text) : ""
       if (card) reply.text = [reply.text, card].filter(Boolean).join("\n\n")
       return reply
     })()
@@ -912,20 +950,28 @@ export const MuseAiPlugin = async (input, options) => {
     const model = typeof body?.model === "string" && body.model ? body.model : MODEL
     const id = `chatcmpl-${randomUUID()}`
     const created = Math.floor(Date.now() / 1000)
+    // Backfill a text-estimate usage: clients (Eta compaction and
+    // its context ring especially) treat missing usage as broken.
+    const promptText = (body?.messages ?? [])
+      .map((m) => typeof m?.content === "string" ? m.content
+        : Array.isArray(m?.content)
+          ? m.content.map((p) => p?.text ?? "").join("\n") : "")
+      .join("\n")
+    const usage = usageOf(promptText, text)
     if (!body?.stream) {
       return new Response(
         JSON.stringify({
           id, object: "chat.completion", created, model,
           choices: [{ index: 0, message: { role: "assistant", content: text }, finish_reason: "stop" }],
-          usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+          usage,
         }),
         { status: 200, headers: { "content-type": "application/json", "x-magpie-sign-in": "kept" } },
       )
     }
-    const chunk = (delta, finishReason = null) =>
-      `data: ${JSON.stringify({ id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta, finish_reason: finishReason }] })}\n\n`
+    const chunk = (delta, finishReason = null, extra = {}) =>
+      `data: ${JSON.stringify({ id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta, finish_reason: finishReason }], ...extra })}\n\n`
     return new Response(
-      chunk({ role: "assistant", content: text }) + chunk({}, "stop") + "data: [DONE]\n\n",
+      chunk({ role: "assistant", content: text }) + chunk({}, "stop", { usage }) + "data: [DONE]\n\n",
       { status: 200, headers: { "content-type": "text/event-stream", "cache-control": "no-cache", "x-magpie-sign-in": "kept" } },
     )
   }
@@ -1063,6 +1109,8 @@ export const MuseAiPlugin = async (input, options) => {
     const id = `chatcmpl-${randomUUID()}`
     const created = Math.floor(Date.now() / 1000)
     const finish = payload.toolCall ? "tool_calls" : "stop"
+    const usage = usageOf("", (payload.text || "")
+      + (payload.toolCall?.function?.arguments ?? ""))
     if (!body?.stream) {
       const message = {
         role: "assistant",
@@ -1073,18 +1121,18 @@ export const MuseAiPlugin = async (input, options) => {
         JSON.stringify({
           id, object: "chat.completion", created, model,
           choices: [{ index: 0, message, finish_reason: finish }],
-          usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+          usage,
         }),
         { status: 200, headers: { "content-type": "application/json", "x-magpie-sign-in": "kept" } },
       )
     }
-    const chunk = (delta, finishReason = null) =>
-      `data: ${JSON.stringify({ id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta, finish_reason: finishReason }] })}\n\n`
+    const chunk = (delta, finishReason = null, extra = {}) =>
+      `data: ${JSON.stringify({ id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta, finish_reason: finishReason }], ...extra })}\n\n`
     let out = chunk({ role: "assistant", content: payload.text || "" })
     if (payload.toolCall) {
       out += chunk({ tool_calls: [{ index: 0, ...payload.toolCall }] })
     }
-    out += chunk({}, finish) + "data: [DONE]\n\n"
+    out += chunk({}, finish, { usage }) + "data: [DONE]\n\n"
     return new Response(out, {
       status: 200,
       headers: { "content-type": "text/event-stream", "cache-control": "no-cache", "x-magpie-sign-in": "kept" },
@@ -1094,6 +1142,9 @@ export const MuseAiPlugin = async (input, options) => {
   const bridgeInjected = new Set()
   const bridgeByCall = new Map() // tool_call id -> {accountId, sessionId, tool, at}
   async function skillStep(body, auth, reply) {
+    // DSH skill catalogue flow only; Eta reads skills via its own
+    // skills_* tools through the bridge.
+    if (detectProfile(declaredTools(body?.tools)).id !== "dsh") return null
     const name = parseSkillRequest(reply?.text)
     if (!name) return null
     let full = ""
@@ -1117,10 +1168,13 @@ export const MuseAiPlugin = async (input, options) => {
     }
     const reply0 = await runPureChat(eng0, account0, contTurn, null, declared0)
     const step0 = bridgeStep(accountId0, reply0, declared0)
-    return step0 || { text: reply0.text, toolCall: null }
+    return step0 || { text: stripBridgeFences(reply0.text), toolCall: null }
   }
   function bridgeStep(accountId, reply, declared) {
-    const parsed = parseToolBlock(reply?.text)
+    const profile = detectProfile(declared)
+    // Double gate: profile whitelist (parser) + client declaration.
+    // Generic clients get no bridge at all (pure-words degrade).
+    const parsed = parseToolBlock(reply?.text, profile.tools)
     if (!parsed) return null
     if (!declared.some((t) => t.name === parsed.tool)) return null
     const call = toolCallOf(parsed.tool, parsed.args)
@@ -1140,7 +1194,7 @@ export const MuseAiPlugin = async (input, options) => {
         bridgeByCall.delete(callId)
         return { ...st, result: raw }
       }
-      if (/^\[DSH 工具结果/.test(raw) || raw.includes("结果结束，继续任务")) {
+      if (/^\[(?:DSH|Eta) 工具结果/.test(raw) || raw.includes("结果结束，继续任务")) {
         return { sessionId: null, tool: "bash", result: raw }
       }
     }
@@ -1148,7 +1202,13 @@ export const MuseAiPlugin = async (input, options) => {
   }
 
   async function chatResponse(body, auth, signal) {
-    const aux = localAuxReply(body?.messages)
+    const declaredHead = declaredTools(body?.tools)
+    const profileHead = detectProfile(declaredHead)
+    // Eta aux shapes carry their own verbatim signatures (aux
+    // requests declare no tools, so profile detection cannot see
+    // them); DSH aux criteria apply only outside the Eta profile.
+    const aux = etaAuxReply(body?.messages, body?.tool_choice)
+      ?? (profileHead.id !== "eta" ? localAuxReply(body?.messages) : null)
     if (aux) return localAuxResponse(body, aux.text)
     // Tool-result tail: a delivery step coming back from DSH. Handle
     // locally — the user's words must not go upstream a second time.
@@ -1172,7 +1232,8 @@ export const MuseAiPlugin = async (input, options) => {
       }
       if (bridge.sessionId) rememberSideChat(accountId0, contKey, bridge.sessionId)
       const contTurn = {
-        prompt: toolResultPrompt(bridge.tool, bridge.result),
+        prompt: toolResultPrompt(bridge.tool, bridge.result, 30000,
+          detectProfile(declared0).id),
         words: "", refs: [], lookupKeys: [contKey],
         registerKeys: () => [contKey], requestKey: contKey,
       }
@@ -1193,7 +1254,10 @@ export const MuseAiPlugin = async (input, options) => {
       }
       const stepF = bridgeStep(accountId0, reply0, declared0)
       if (stepF) return stepResponse(body, stepF)
-      return stepResponse(body, { text: reply0.text || "（上游未给出结果，请再发一次继续。）", toolCall: null })
+      return stepResponse(body, {
+        text: stripBridgeFences(reply0.text) || "（上游未给出结果，请再发一次继续。）",
+        toolCall: null,
+      })
     }
     const advanced = advanceDelivery(body?.messages)
     if (advanced !== undefined) {
@@ -1208,15 +1272,21 @@ export const MuseAiPlugin = async (input, options) => {
     // purpose — nothing but the user's latest words goes upstream.
     // Tool names are read locally only (file delivery routing).
     const declared = declaredTools(body?.tools)
+    const profile = detectProfile(declared)
     const turn = extractPureTurn(body?.messages)
-    // Combo route: work intent -> inject bridge instructions + skill
-    // catalog once per conversation; plain chat stays pure original.
-    const convKey = `${accountId}:${(turn.prevUserWords ?? [])[0] || turn.prompt}`
-    if (isWorkIntent(turn.prompt || "") && !bridgeInjected.has(convKey)) {
+    // Combo route: work intent -> inject bridge instructions (plus
+    // the DSH skill catalog in DSH only) once per conversation;
+    // plain chat and generic clients stay pure original-words.
+    const convKey = `${accountId}:${profile.id}:${(turn.prevUserWords ?? [])[0] || turn.prompt}`
+    const work = profile.id !== "generic" && isWorkIntent(turn.prompt || "", profile.id)
+    if (work && !bridgeInjected.has(convKey)) {
       bridgeInjected.add(convKey)
-      turn.prompt = `${turn.prompt}\n\n${bridgeInstructions(declared)}\n\n${skillCatalogText()}`
-    } else if (isWorkIntent(turn.prompt || "")) {
-      turn.prompt = `${turn.prompt}\n\n[提醒：你正在 DSH 工具桥模式，本地文件用 dsh-tool 围栏块调用 read 等工具，不要说读不到本地路径。]`
+      turn.prompt = `${turn.prompt}\n\n${bridgeInstructions(declared, profile.id)}`
+        + (profile.injectSkillCatalog ? `\n\n${skillCatalogText()}` : "")
+    } else if (work) {
+      turn.prompt = profile.id === "eta"
+        ? `${turn.prompt}\n\n[提醒：你正在 Eta 工具桥模式，本地文件用 eta-tool 围栏块调用 read_file 等工具，不要说读不到本地路径。]`
+        : `${turn.prompt}\n\n[提醒：你正在 DSH 工具桥模式，本地文件用 dsh-tool 围栏块调用 read 等工具，不要说读不到本地路径。]`
     }
     const model = typeof body?.model === "string" && body.model ? body.model : MODEL
     const account = { id: accountId, cookies: cred.cookies, cookieExpires: cred.cookieExpires }
@@ -1232,16 +1302,20 @@ export const MuseAiPlugin = async (input, options) => {
       if (skStep) return stepResponse(body, skStep)
       const bStep = bridgeStep(accountId, reply, declared)
       if (bStep) return stepResponse(body, bStep)
-      const step = startDelivery(accountId, turn, reply)
+      const step = profile.toolDeliver ? startDelivery(accountId, turn, reply) : null
       if (step) return stepResponse(body, step)
+      // A fence that did not convert (sensitive/undeclared tool) is
+      // protocol, not content — never show it raw.
+      const displayText = stripBridgeFences(reply.text)
+        || "（上游本轮没有给出可显示的文字，请再发一句。）"
       // Media rides as structured parts, never base64 in the text
       // (gateway loop guard, see buildReply). Plain text stays a
       // string when there is no media, for client compatibility.
       const message = {
         role: "assistant",
         content: reply.mediaParts.length
-          ? [{ type: "text", text: reply.text }, ...reply.mediaParts]
-          : reply.text,
+          ? [{ type: "text", text: displayText }, ...reply.mediaParts]
+          : displayText,
         ...(reply.mirror ? { images: reply.mediaParts } : {}),
       }
       const finishReason = "stop"
@@ -1330,17 +1404,17 @@ export const MuseAiPlugin = async (input, options) => {
           if (w && full.trim().length <= w.length && w.startsWith(full.trim())) hold = 0
           if (full.trim().length <= 60 &&
             /^(好|好的|行|没问题)?[，。]?\s*(我去|我来|让我|我先|我这就|马上|这就)/.test(full.trim())) hold = 0
-          const fence = full.search(/```dsh-(tool|skill)/)
+          const fence = full.search(/```(?:eta|dsh|magpie)-(?:tool|skill)/)
           if (fence >= 0 && (hold < 0 || fence < hold)) hold = fence
           const partial = full.lastIndexOf("```")
           if (partial >= 0 && full.length - partial < 12 && (hold < 0 || partial < hold)) hold = partial
-          if (isWorkIntent(turn.prompt || "") || bridgeInjected.has(convKey)) hold = 0
+          if (work || bridgeInjected.has(convKey)) hold = 0
           emitUpTo(full, hold < 0 ? full.length : hold)
         }, declared)
-        // Hide dsh-tool/dsh-skill fences from DSH display: only the
-        // text before the fence is user-visible content.
-        const fenceAt = reply.text.search(/```dsh-(tool|skill)/)
-        const content = fenceAt >= 0 ? reply.text.slice(0, fenceAt).trimEnd() : reply.text
+        // Tool/skill fences are protocol, never display content:
+        // converted ones become tool_calls below, the rest are
+        // stripped here so they cannot leak raw to the user.
+        const content = stripBridgeFences(reply.text)
         // Whatever content was held back goes out before the finish
         // chunk — the held tail is flushed, never dropped. When the
         // final content diverges from what was streamed (upstream
@@ -1370,13 +1444,15 @@ export const MuseAiPlugin = async (input, options) => {
         // File/video delivery via DSH's write+present tools: emit the
         // write tool call and finish as tool_calls; DSH runs it and
         // the tool-result turn advances the state machine locally.
-        const step = bStepEarly || startDelivery(accountId, turn, reply)
+        const step = bStepEarly
+          || (profile.toolDeliver ? startDelivery(accountId, turn, reply) : null)
         if (step) {
           enqueue(chunk({ tool_calls: [{ index: 0, ...step.toolCall }] }))
         }
         enqueue(`data: ${JSON.stringify({
           id, object: "chat.completion.chunk", created, model,
           choices: [{ index: 0, delta: {}, finish_reason: step ? "tool_calls" : "stop" }],
+          usage: usageOf(turn.prompt, reply.text),
         })}\n\n`)
         enqueue("data: [DONE]\n\n")
         controller?.close()
@@ -1644,9 +1720,12 @@ async function quotaOf(accountId, account) {
             name: "Muse Spark",
             reasoning: false,
             attachment: true,
-            // Pure original-words mode: upstream Muse uses its own
-            // tools; the client must not expect tool_calls back.
-            tool_call: false,
+            // Hybrid mode: chat stays pure original-words, work
+            // turns return real tool_calls through the bridge.
+            // Eta decides whether to declare tools at all from this
+            // flag, so it must be true even though most turns are
+            // tool-free (see README for the DSH-side difference).
+            tool_call: true,
             modalities: { input: ["text", "image"], output: ["text"] },
             limit: { context: CONTEXT_TOKENS, output: OUTPUT_TOKENS },
             cost: { input: 0, output: 0, cache_read: 0, cache_write: 0 },
@@ -1688,8 +1767,39 @@ async function quotaOf(accountId, account) {
             limit: { context: 0, output: 0 },
             cost: { input: 0, output: 0, cache_read: 0, cache_write: 0 },
           },
+          // Aliases without image/video in the id, for clients whose
+          // model sync filters those marker words out (Eta). Same
+          // routing and capability declarations as the originals.
+          [IMAGE_ALIAS]: {
+            name: "Muse Draw",
+            reasoning: false,
+            attachment: true,
+            tool_call: false,
+            tag: "生图",
+            modalities: { input: ["text", "image"], output: ["image"] },
+            capabilities: { output: { text: false, image: true, audio: false, video: false, pdf: false } },
+            limit: { context: 0, output: 0 },
+            cost: { input: 0, output: 0, cache_read: 0, cache_write: 0 },
+          },
+          [VIDEO_ALIAS]: {
+            name: "Muse Motion",
+            reasoning: false,
+            attachment: true,
+            tool_call: false,
+            tag: "生视频",
+            modalities: { input: ["text", "image"], output: ["video"] },
+            capabilities: { output: { text: false, image: false, audio: false, video: true, pdf: false } },
+            limit: { context: 0, output: 0 },
+            cost: { input: 0, output: 0, cache_read: 0, cache_write: 0 },
+          },
           ...(was.models ?? {}),
         },
+      }
+      // An upgraded install's saved config still carries the old
+      // tool_call:false; Eta would then never declare tools and the
+      // bridge would silently stay off. The declaration is ours.
+      if (cfg.provider[PROVIDER].models[MODEL]) {
+        cfg.provider[PROVIDER].models[MODEL].tool_call = true
       }
     },
 
@@ -1827,10 +1937,11 @@ async function quotaOf(accountId, account) {
                 // core keeps plugin media models in chat lists for now
                 // (pluginTalks, #2792), so a client can pick one as its chat
                 // model. Refuse clearly instead of answering as text chat.
-                if (body.model === IMAGE_MODEL || body.model === VIDEO_MODEL) {
-                  const kind = body.model === IMAGE_MODEL ? "生图" : "生视频"
+                if (MEDIA_MODELS[body.model]) {
+                  const kind = MEDIA_MODELS[body.model]
+                  const api = kind === "生图" ? "图片生成接口（/images/generations）" : "视频接口（/videos）"
                   return errorResponse(errBadRequest(
-                    `${body.model} 是${kind}模型，不能用作聊天模型；聊天请选 ${MODEL}，${kind}请在 Magpie 的${kind}设置里选它`))
+                    `${body.model} 是${kind}模型，不能用作聊天模型；聊天请选 ${MODEL}，${kind}请走${api}或在 Magpie 的${kind}设置里选它`))
                 }
                 return await chatResponse(body, await getAuth(), init?.signal)
               }
