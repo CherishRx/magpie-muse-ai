@@ -7,8 +7,9 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import { MuseAiPlugin } from "../index.mjs";
-import { detectProfile, ETA_TOOLS } from "../lib/clients.mjs";
-import { parseToolBlock, stripBridgeFences } from "../lib/bridge.mjs";
+import { detectProfile, etaGate, ETA_TOOLS, normalizeAskArgs } from "../lib/clients.mjs";
+import { isWorkIntent, parseToolBlock, stripBridgeFences } from "../lib/bridge.mjs";
+import { extractWidgetOptions } from "../lib/tools.mjs";
 import { etaAuxReply } from "../lib/pure.mjs";
 
 const AUTH = {
@@ -42,7 +43,11 @@ const ETA_DECLARED = [
   tool("update_task_list", { tasks: {} }),
   tool("read_credentials", { name: {} }),
   tool("device_control", { action: {} }),
-  tool("personal_search", { query: {} }),
+  tool("personal_search", { source: {}, query: {}, limit: {} }, ["source"]),
+  tool("read_personal_item", { ref: {} }, ["ref"]),
+  tool("get_current_context"),
+  tool("calendar", { action: {}, query: {}, event_id: {} }, ["action"]),
+  tool("note", { action: {}, query: {}, note_id: {} }, ["action"]),
   tool("browser_use", { action: {} }),
   tool("subagent", { prompt: {} }),
   tool("ask_user_question", { question: {} }),
@@ -62,6 +67,7 @@ function scriptedEngine(replies) {
         mediaRefs: reply.mediaRefs ?? [],
         mediaMissing: false, mediaFetchFailed: 0, approvalsDenied: 0,
         sessionId: opts.sessionId,
+        widgetEvents: reply.widgetEvents ?? [],
       };
     },
   };
@@ -330,4 +336,199 @@ test("别名模型声明存在，chat 选 muse-draw 被拒", async () => {
   const body = await res.json();
   assert.match(JSON.stringify(body), /muse-draw 是生图模型/);
   assert.equal(engine.calls.length, 0);
+});
+
+const ETA_SYSTEM = "运行载体：Eta，开源第三方 Android 系统级 AI Agent（作者 Mangi-11 / 蛮吉）";
+
+test("v1.3.0 profile：system 锚点识别 Eta（tools 被网关吞掉时）", () => {
+  assert.equal(detectProfile([], [{ role: "system", content: ETA_SYSTEM }]).id, "eta");
+  assert.equal(detectProfile([], [{ role: "user", content: ETA_SYSTEM }]).id, "generic");
+  assert.ok(ETA_TOOLS.includes("personal_search"));
+  assert.ok(ETA_TOOLS.includes("ask_user_question"));
+  assert.ok(!ETA_TOOLS.includes("device_control"));
+  assert.ok(!ETA_TOOLS.includes("browser_use"));
+});
+
+test("v1.3.0 参数门控：只读子集放行，写删/敏感源拦截", () => {
+  assert.equal(etaGate("personal_search", { source: "messages", query: "x" }).ok, true);
+  assert.equal(etaGate("personal_search", { source: "clipboard_history" }).ok, false);
+  assert.equal(etaGate("calendar", { action: "search", query: "会" }).ok, true);
+  assert.equal(etaGate("calendar", { action: "delete", event_id: "1" }).ok, false);
+  assert.equal(etaGate("note", { action: "create", title: "t" }).ok, false);
+  assert.equal(etaGate("personal_activity", { kind: "health" }).ok, false);
+  assert.equal(etaGate("device_info", { target: "logcat" }).ok, false);
+  assert.equal(etaGate("observe_screen", { include_screenshot: true }).ok, false);
+  assert.equal(etaGate("observe_screen", {}).args.include_screenshot, false);
+  const ask = normalizeAskArgs({ questions: [{ question: "选哪个？", options: [
+    { label: "A. 方案一", recommended: true }, { label: "方案二" }, { label: "其他（自定义）" },
+  ] }] });
+  assert.equal(ask.questions[0].id, "q_1");
+  assert.deepEqual(ask.questions[0].options.map((o) => o.label), ["方案一", "方案二"]);
+  assert.equal(normalizeAskArgs({ questions: [{ question: "q", options: [{ label: "只有一个" }] }] }), null);
+});
+
+test("v1.3.0 触发词：本地数据原话进工作模式", () => {
+  assert.equal(isWorkIntent("看看我通知", "eta"), true);
+  assert.equal(isWorkIntent("把邮箱注册链路打通", "eta"), true);
+  assert.equal(isWorkIntent("/sdcard/Download/a.apk 在吗", "eta"), true);
+  assert.equal(isWorkIntent("今天心情不错", "eta"), false);
+});
+
+test("v1.3.0 Eta 首轮无条件注入：无触发词也带桥说明，本地数据工具可转", async () => {
+  const engine = scriptedEngine([{
+    text: '我查一下通知。\n```eta-tool\n{"tool":"personal_search","args":{"source":"active_notifications","limit":5}}\n```',
+  }]);
+  const { loader } = await makeLoader(engine);
+  const res = await post(loader, {
+    model: "muse-spark", stream: false, tools: ETA_DECLARED,
+    messages: [
+      { role: "system", content: ETA_SYSTEM },
+      { role: "user", content: "继续" },
+    ],
+  });
+  assert.match(engine.calls[0], /Eta 工具桥说明/);
+  assert.match(engine.calls[0], /personal_search\(source\*/);
+  assert.match(engine.calls[0], /ask_user_question/);
+  assert.match(engine.calls[0], /不要用你自己的选项组件/);
+  const body = await res.json();
+  assert.equal(body.choices[0].finish_reason, "tool_calls");
+  assert.equal(body.choices[0].message.tool_calls[0].function.name, "personal_search");
+});
+
+test("v1.3.0 tools 被吞（declared 空）+ system 锚点：围栏仍转，签名兜底", async () => {
+  const engine = scriptedEngine([{
+    text: '```eta-tool\n{"tool":"read_file","args":{"path":"/sdcard/Download/qwen.zip"}}\n```',
+  }]);
+  const { loader } = await makeLoader(engine);
+  const res = await post(loader, {
+    model: "muse-spark", stream: false,
+    messages: [
+      { role: "system", content: ETA_SYSTEM },
+      { role: "user", content: "看看我下载目录的 qwen 插件文件" },
+    ],
+  });
+  assert.match(engine.calls[0], /read_file\(path\*/);
+  const body = await res.json();
+  assert.equal(body.choices[0].finish_reason, "tool_calls");
+  assert.equal(body.choices[0].message.tool_calls[0].function.name, "read_file");
+});
+
+test("v1.3.0 门控拦截回喂上游重试，不裸奔不 stall", async () => {
+  const engine = scriptedEngine([
+    { text: '```eta-tool\n{"tool":"calendar","args":{"action":"delete","event_id":"9"}}\n```' },
+    { text: "删日历不在放行范围，我只能帮你查。" },
+  ]);
+  const { loader } = await makeLoader(engine);
+  const res = await post(loader, {
+    model: "muse-spark", stream: false, tools: ETA_DECLARED,
+    messages: [
+      { role: "system", content: ETA_SYSTEM },
+      { role: "user", content: "把明天的会删了" },
+    ],
+  });
+  const body = await res.json();
+  assert.equal(engine.calls.length, 2);
+  assert.match(engine.calls[1], /插件拦截/);
+  assert.match(engine.calls[1], /只放行只读/);
+  assert.equal(body.choices[0].finish_reason, "stop");
+  assert.match(body.choices[0].message.content, /只能帮你查/);
+  assert.ok(!body.choices[0].message.content.includes("eta-tool"));
+});
+
+test("v1.3.0 ask_user_question 围栏转弹窗 tool_call 并归一化", async () => {
+  const engine = scriptedEngine([{
+    text: '需要你拍板。\n```eta-tool\n{"tool":"ask_user_question","args":{"title":"选择方案","questions":[{"question":"用哪种方式继续？","options":[{"label":"A. 方案一","recommended":true},{"label":"方案二"},{"label":"其他"}]}]}}\n```',
+  }]);
+  const { loader } = await makeLoader(engine);
+  const res = await post(loader, {
+    model: "muse-spark", stream: false, tools: ETA_DECLARED,
+    messages: [
+      { role: "system", content: ETA_SYSTEM },
+      { role: "user", content: "继续做" },
+    ],
+  });
+  const body = await res.json();
+  assert.equal(body.choices[0].finish_reason, "tool_calls");
+  const call = body.choices[0].message.tool_calls[0];
+  assert.equal(call.function.name, "ask_user_question");
+  const args = JSON.parse(call.function.arguments);
+  assert.equal(args.title, "选择方案");
+  assert.deepEqual(args.questions[0].options.map((o) => o.label), ["方案一", "方案二"]);
+});
+
+test("v1.3.0 上游 widget 选项提取并合成 Eta 弹窗", async () => {
+  const widgetEvents = [{
+    event_name: "presentation.widget",
+    payload: { widget: { question: "要再来一张吗？", options: [
+      { label: "再来一张" }, { label: "换个风格", description: "水彩" }, { label: "就这样" },
+    ] } },
+  }];
+  assert.deepEqual(
+    extractWidgetOptions(widgetEvents).options.map((o) => o.label),
+    ["再来一张", "换个风格", "就这样"]);
+  const engine = scriptedEngine([{
+    text: "画好了。要再来一张吗？\n[[hatch_widget:widget-123]]",
+    widgetEvents,
+  }]);
+  const { loader } = await makeLoader(engine);
+  const res = await post(loader, {
+    model: "muse-spark", stream: false, tools: ETA_DECLARED,
+    messages: [
+      { role: "system", content: ETA_SYSTEM },
+      { role: "user", content: "画只猫" },
+    ],
+  });
+  const body = await res.json();
+  assert.equal(body.choices[0].finish_reason, "tool_calls");
+  const call = body.choices[0].message.tool_calls[0];
+  assert.equal(call.function.name, "ask_user_question");
+  const args = JSON.parse(call.function.arguments);
+  assert.equal(args.questions[0].question, "要再来一张吗？");
+  assert.deepEqual(args.questions[0].options.map((o) => o.label),
+    ["再来一张", "换个风格", "就这样"]);
+  assert.ok(!body.choices[0].message.content.includes("hatch_widget"));
+});
+
+test("v1.3.0 generic 客户端 widget 选项降级编号列表", async () => {
+  const engine = scriptedEngine([{
+    text: "选一个吧。\n[[hatch_widget:widget-9]]",
+    widgetEvents: [{ event_name: "widget.options",
+      payload: { options: ["红色", "蓝色"] } }],
+  }]);
+  const { loader } = await makeLoader(engine);
+  const res = await post(loader, {
+    model: "muse-spark", stream: false,
+    messages: [{ role: "user", content: "什么颜色好" }],
+  });
+  const body = await res.json();
+  assert.equal(body.choices[0].finish_reason, "stop");
+  assert.match(body.choices[0].message.content, /1\. 红色/);
+  assert.match(body.choices[0].message.content, /2\. 蓝色/);
+  assert.ok(!body.choices[0].message.content.includes("hatch_widget"));
+});
+
+test("v1.3.0 tool_call 旧协议围栏兼容", () => {
+  const parsed = parseToolBlock(
+    '```tool_call\n{"name":"read_file","arguments":"{\\"path\\":\\"/x\\"}"}\n```', ETA_TOOLS);
+  assert.equal(parsed.tool, "read_file");
+  assert.deepEqual(parsed.args, { path: "/x" });
+});
+
+test("v1.3.0 widget 选项提取不到时自动续轮编号重列（DSH 截图场景）", async () => {
+  const engine = scriptedEngine([
+    { text: "我可以帮你改成合规版。\n[[hatch_widget:widget-7]]" },
+    { text: "1. 一键打开页面手动粘贴\n2. 只做账号保存和状态管理" },
+  ]);
+  const { loader } = await makeLoader(engine);
+  const res = await post(loader, {
+    model: "muse-spark", stream: false,
+    tools: [tool("read", { file_path: {} }, ["file_path"]), tool("bash", { command: {} }, ["command"])],
+    messages: [{ role: "user", content: "把邮箱注册链路打通" }],
+  });
+  const body = await res.json();
+  assert.equal(engine.calls.length, 2);
+  assert.match(engine.calls[1], /编号列表/);
+  assert.match(body.choices[0].message.content, /合规版/);
+  assert.match(body.choices[0].message.content, /1\. 一键打开页面/);
+  assert.ok(!body.choices[0].message.content.includes("选项按钮，DSH 里点不了"));
 });

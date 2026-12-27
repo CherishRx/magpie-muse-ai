@@ -1,6 +1,6 @@
 # magpie-muse-ai
 
-把 muse.ai 网页账号接进 Magpie 的供应商插件，适配 **DSH Go** 与 **Eta** 两个客户端（按客户端声明的工具名自动检测，检测不到的客户端保持纯原话安全降级）。纯 JS、零依赖，走 Noise/Hatch 协议直连，**不需要浏览器、不需要 Chrome**，安卓端与桌面端行为一致。多用户多账号：每个账号各自登录、各自额度、各自对话绑定，不写死任何人的账号信息。
+把 muse.ai 网页账号接进 Magpie 的供应商插件，适配 **DSH Go** 与 **Eta** 两个客户端（Eta 按 system 锚点「运行载体：Eta」或声明的工具名自动检测，DSH 按工具名检测，检测不到的客户端保持纯原话安全降级）。纯 JS、零依赖，走 Noise/Hatch 协议直连，**不需要浏览器、不需要 Chrome**，安卓端与桌面端行为一致。多用户多账号：每个账号各自登录、各自额度、各自对话绑定，不写死任何人的账号信息。
 
 - Provider id：`muse-ai`
 - 版本：**1.2.0**
@@ -60,7 +60,7 @@ magpie plugin add /path/to/muse-plugin
 - **聊天**（含生图、生视频、天气）：纯原话，零注入，走上游云电脑。
 - **干活**：原话命中触发词进工作模式，首轮注入工具桥说明 + DSH 自带技能目录（companion-adapt、dsh-go-guide、dsh-go-plugin、dsh-go-support、dsh-go-ui、dsh-go-visual，约 1,000 token，只注入一次，后续靠上游记忆驱动）。
 - **触发词**：改代码、读文件、编译、提仓、推仓、发版、补丁、工作区、用工具、生成失败、失败了、报错、提交、修复、重构；英文版 GIT / COMMIT / PUSH / EDIT CODE / READ FILE / COMPILE / BUILD / RELEASE / PATCH / WORKSPACE / USE TOOL / GENERATION FAILED / FAILED / ERROR / FIX / REFACTOR（统一转大写匹配）；`muse` 不分大小写是最高触发条件。
-- **工具桥**在 DSH 只开干活必需 8 个：read / grep / glob / edit / write / bash / apply_patch / present。上游输出 dsh-tool 围栏块，插件转成真 tool_call，DSH 在本机执行，结果喂回同一旁聊续跑，直到调下一个工具或给最终结果。Eta 的工具集与围栏见下节。解析器同时接受 `eta-tool` / `dsh-tool` / `magpie-tool` 三种围栏名，但转换前双重门控：工具必须既被客户端声明、又在该客户端白名单里；转不了的围栏会被剥掉，不会原样显示给用户。
+- **工具桥**在 DSH 只开干活必需 8 个：read / grep / glob / edit / write / bash / apply_patch / present。上游输出 dsh-tool 围栏块，插件转成真 tool_call，DSH 在本机执行，结果喂回同一旁聊续跑，直到调下一个工具或给最终结果。Eta 的工具集与围栏见下节。解析器同时接受 `eta-tool` / `dsh-tool` / `magpie-tool` 三种围栏名（兼容旧 `tool_call` 围栏与 `{"name","arguments"}` 形状），转换前门控：工具必须在该客户端白名单里、且被客户端声明（Eta 例外：网关转译若吞掉工具声明，靠 system 锚点识别后仍放行白名单工具，Eta 本机的声明集校验是最后一道门）；转不了的围栏会被剥掉，不会原样显示给用户。上游的选项按钮（`[[hatch_widget:…]]`）在两个客户端都渲染不了：插件从上游事件载荷里提取选项，Eta 合成原生 `ask_user_question` 选择卡、DSH 拼编号列表；提取不到时自动让上游用纯文字编号重列，选项不丢。
 - **技能全文按需**：上游请求哪个技能，插件注入哪个 SKILL.md 全文，不预付全部。
 - **分工**：DSH 本地文件读写、本地编译测试用 DSH 工具；查公开仓库、网页、生成媒体用上游云电脑。同一任务只在一头做，不要两头重复。
 - **DSH 里编译用 DSH 本地环境**：先确认架构（uname -m）和 JDK 版本，优先用项目脚本自带的工具选择逻辑，不要手动覆盖 AAPT2 / ZIPALIGN 等工具路径；SDK 自带工具可能是 x86 版，手机 arm 跑不了，仓库里有 aarch64 版就用仓库的。
@@ -76,19 +76,19 @@ magpie plugin add /path/to/muse-plugin
 
 ## Eta 客户端
 
-Eta 经本机 Magpie 网关接入本插件，插件按 Eta 声明的工具名（`read_file` + `terminal`/`edit_file`）自动识别，不用手动切模式。
+Eta 经本机 Magpie 网关接入本插件，插件按 Eta 的 system 锚点（「运行载体：Eta」，含纯聊天档）或声明的工具名（`read_file` + `terminal`/`edit_file`）自动识别，不用手动切模式。网关转译若吞掉工具声明，插件用内置签名兜底注入桥说明。
 
 **安装**：在 Eta 内置 Magpie 的管理页/CLI 导入插件 zip 或目录（具体入口以 Magpie 管理页为准），登录账号后一键接入，聊天模型选 `muse-spark`。生图/生视频在 Eta 里选 `muse-draw` / `muse-motion`——Eta 的模型同步会过滤掉 id 里含 `image`/`video` 的模型，原 id `muse-image` / `muse-video` 在 Eta 里选不到，别名与原 id 同路由同能力，DSH 继续用原 id 不受影响。媒体模型不能当聊天模型选，选错会明确报错并提示对应接口。
 
-**工作模式**：触发词与 DSH 相同，Eta 的文件附件块（`# Files mentioned by the user:`）也触发。首轮注入 Eta 工具桥说明，上游输出 `eta-tool` 围栏块，插件转成真 tool_call，Eta 在本机执行、结果喂回同一旁聊续跑。参数用 Eta 原生名零映射透传。技能用 Eta 自己的 `skills_list` / `skills_read` 工具按需读，插件不注入 DSH 技能目录。
+**工作模式**：每个 Eta 会话首轮无条件注入工具桥说明（v1.3.0 起；此前只靠触发词，「把邮箱注册链路打通」「继续」这类原话不触发，上游会以为读不到本地文件），之后靠旁聊记忆。触发词另含本地数据词（通知/短信/本地/下载目录等）与 Eta 文件附件块。上游输出 `eta-tool` 围栏块，插件转成真 tool_call，Eta 在本机执行、结果喂回同一旁聊续跑。参数用 Eta 原生名零映射透传。技能用 Eta 自己的 `skills_list` / `skills_read` 工具按需读，插件不注入 DSH 技能目录。需要用户拍板时上游用 `ask_user_question` 弹窗（Eta 内联选择卡），不用它自己的选项按钮。
 
-**白名单是唯一门控**：Eta 的工具默认全开、无逐次审批，所以插件只放行干活必需的 16 个：`read_file`、`write_file`、`edit_file`、`stat_file`、`list_directory`、`glob_files`、`grep_files`（字面搜索，非正则）、`read_image`、`terminal`、`terminal_job`、`web_search`、`fetch_url`、`skills_list`、`skills_read`、`skills_read_resource`、`update_task_list`。设备控制、日历/闹钟/笔记、个人数据搜索、凭据读取、GUI 手势、`browser_use`、`subagent`、`ask_user_question`、`plugin_*`、`memory_*`、`mind_*` 一律不放行——上游就算输出这些工具的围栏也不会执行、不会显示。要开某个敏感工具需改 `lib/clients.mjs` 的 `ETA_TOOLS` 白名单并自行承担风险。
+**白名单+参数门控是唯一门控**：Eta 的工具默认全开、无逐次审批，所以插件只放行：干活工具 16 个（`read_file`、`write_file`、`edit_file`、`stat_file`、`list_directory`、`glob_files`、`grep_files`（字面搜索，非正则）、`read_image`、`terminal`、`terminal_job`、`web_search`、`fetch_url`、`skills_list`、`skills_read`、`skills_read_resource`、`update_task_list`）、`ask_user_question` 弹窗、只读本地数据（`get_current_context`、`search_apps`、`personal_search`、`read_personal_item`、`summarize_bills`、`personal_activity`、`calendar`、`alarm`、`note`、`device_info`、`memory_get`、`mind_read`、`observe_screen`）。归并工具做参数级门控：`calendar`/`alarm`/`note` 只放只读 action，`personal_search` 排除剪贴板/聊天图片/录音索引源，`personal_activity` 排除健康/定位，`device_info` 排除 setting/logcat，`observe_screen` 不带截图；被拦截的调用会把原因喂回上游重试，不会 stall。凭据读取、剪贴板读写、设备控制、写删类 action、GUI 手势、`browser_use`、`subagent`、`plugin_*`、记忆/心智写删一律不放行。注意：工具结果会进 muse.ai 旁聊历史并保留，本地数据只在用户要求或任务确实需要时读（桥说明里已写明）。要调整放行范围改 `lib/clients.mjs` 的 `ETA_TOOLS` / `etaGate` 并自行承担风险。
 
 **交付方式**：Eta 没有文件呈现工具，产物走正文 Markdown：图片独立行内嵌，视频给 `eta-video` 围栏 + 链接，文件给 https 链接（本地路径链接在 Eta 里点不了，插件会报绝对路径）。天气回复只给正文，不出 DSH 的 dsh-ui 卡。
 
 **辅助请求本地拦截**：Eta 的标题生成、语音转写纠错、角色改写、上下文压缩、Mind 定向都不发上游、不建旁聊、不耗额度，本地生成并回填 usage 估算。其中压缩是本地抽取式交接摘要（摘最近若干轮原话拼成，标注为本地摘要，不是模型总结）；Mind 定向本地回空计划 JSON（不销账、不写记忆、不发起深研，信号载荷不离开设备，代价是这批信号被跳过、不参与记忆演进）。
 
-**已知限制（Eta）**：真机 Eta 与 Magpie 网关转译形状未经本版本实测验证；Mind 演进与模型级压缩摘要在用本模型时不生效（见上）；其余限制同下「已知限制」。
+**已知限制（Eta）**：Magpie 网关转译是否透传工具声明/回包形状未经实测，插件已按「可能被吞」做锚点识别+签名兜底+本机声明集兜底，真机验证以实际工具卡为准；纯聊天档（pure_chat）下上游若调工具会被 Eta 拒绝，插件收到错误后熔断改纯文字；上游 widget 事件载荷形状未文档化，选项提取不到时走编号重列兜底（多一轮上游）；Mind 演进与模型级压缩摘要在用本模型时不生效（见上）；其余限制同下「已知限制」。
 
 ## 记忆与旁聊（两侧怎么对应）
 
@@ -113,7 +113,7 @@ Eta 经本机 Magpie 网关接入本插件，插件按 Eta 声明的工具名（
 
 ## 已知限制
 
-- `muse-spark` 聊天轮不做客户端工具调用；工作轮只操作白名单内的客户端工具（DSH 8 个 / Eta 16 个），白名单外的工具永远调不到。
+- `muse-spark` 聊天轮不做客户端工具调用；工作轮只操作白名单内的客户端工具（DSH 8 个 / Eta 干活 16 个 + 弹窗 + 只读本地数据，参数级门控），白名单外的工具永远调不到。
 - 无 reasoning 流；回复 token 数上游不报，显示为 0。
 - 媒体单文件上限 64MiB，内嵌回传有体积上限（图片单张约 1.2MB、总量约 2.4MB），超限说明后去旁聊下载。
 - 生成超时上限 10 分钟；客户端若有更短超时可能先断开（上游回合在后台跑完并缓存，重试可拿回结果）。

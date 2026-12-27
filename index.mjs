@@ -31,10 +31,10 @@ import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { Kind, errAuth, errBadRequest, kindOf, retryAfterMsOf } from "./lib/errors.mjs"
 import { declaredTools, dedupeMediaFiles, etaAuxReply, extractPureTurn, localAuxReply, loopGuardRisk, stripMediaMetadata, weatherCardNote } from "./lib/pure.mjs"
-import { cleanUpstreamText, hasUpstreamWidget, holdFrom } from "./lib/tools.mjs"
+import { cleanUpstreamText, extractWidgetOptions, hasUpstreamWidget, holdFrom } from "./lib/tools.mjs"
 import { fetchUsage } from "./lib/usage.mjs"
 import { bridgeInstructions, isWorkIntent, parseSkillRequest, parseToolBlock, skillCatalogText, stripBridgeFences, toolResultPrompt } from "./lib/bridge.mjs"
-import { detectProfile } from "./lib/clients.mjs"
+import { detectProfile, etaGate, normalizeAskArgs } from "./lib/clients.mjs"
 
 const PROVIDER = "muse-ai"
 const MODEL = "muse-spark"
@@ -614,10 +614,20 @@ export const MuseAiPlugin = async (input, options) => {
     const raw = typeof result?.text === "string" ? result.text : ""
     let content = cleanUpstreamText(raw)
     const notes = []
-    if (hasUpstreamWidget(raw)) {
-      notes.push(profile === "dsh"
-        ? "（上游给了选项按钮，DSH 里点不了，直接回复你的选择即可。）"
-        : "（上游给了选项按钮，这里点不了，直接回复你的选择即可。）")
+    if (hasUpstreamWidget(raw) && !opts.askAvailable) {
+      const recovered = opts.widgetOptions?.options ?? []
+      if (recovered.length >= 2) {
+        // Options recovered from the widget event payload: show
+        // them as a numbered list the user can reply to (the
+        // token alone used to swallow the choices entirely).
+        const lines = recovered.map((o, i) =>
+          `${i + 1}. ${o.label}${o.description ? ` — ${o.description}` : ""}`)
+        notes.push(`（上游给了选项按钮，这里点不了，回复序号或选项文字即可：\n${lines.join("\n")}）`)
+      } else {
+        notes.push(profile === "dsh"
+          ? "（上游给了选项按钮，DSH 里点不了，直接回复你的选择即可。）"
+          : "（上游给了选项按钮，这里点不了，直接回复你的选择即可。）")
+      }
     }
     if (!content && !result?.media?.length) {
       content = "（上游本轮没有给出可显示的文字，请再发一句。）"
@@ -837,7 +847,7 @@ export const MuseAiPlugin = async (input, options) => {
   // about to ask for again. A user cancel therefore lets this one
   // turn finish upstream in the background — bounded by the engine
   // timeout, and its result is cached for the retry window.
-  async function runPureChat(eng, account, turn, onText, declared = []) {
+  async function runPureChat(eng, account, turn, onText, declared = [], messages = null) {
     const cacheKey = sideChatKey(account.id, turn.requestKey)
     const hit = turnCache.get(cacheKey)
     if (hit?.state === "done" && Date.now() - hit.at <= TURN_CACHE_MS) {
@@ -886,9 +896,16 @@ export const MuseAiPlugin = async (input, options) => {
         } else break
       }
       const toolNames = new Set(declared.map((t) => t.name))
-      const profile = detectProfile(declared)
+      const profile = detectProfile(declared, messages)
+      const widgetOptions = extractWidgetOptions(result?.widgetEvents)
       const reply = buildReply({ ...result, text }, {
         profile: profile.id,
+        widgetOptions,
+        // Eta carries options natively via ask_user_question;
+        // bridgeStep synthesizes that tool call from the
+        // recovered widget options instead of a text list.
+        askAvailable: profile.id === "eta"
+          && (declared.length === 0 || toolNames.has("ask_user_question")),
         // write+present delivery is a DSH-shaped path; Eta has no
         // such tools and its profile switches it off explicitly.
         toolDeliver: profile.toolDeliver
@@ -902,6 +919,7 @@ export const MuseAiPlugin = async (input, options) => {
       // never disturbs the side-chat fingerprint. DSH only — Eta
       // and generic clients get the plain weather text.
       reply.sessionId = result?.sessionId || sessionId
+      reply.widgetOptions = widgetOptions
       const card = profile.weatherCard ? weatherCardNote(turn.prompt, text) : ""
       if (card) reply.text = [reply.text, card].filter(Boolean).join("\n\n")
       return reply
@@ -1166,23 +1184,109 @@ export const MuseAiPlugin = async (input, options) => {
       words: "", refs: [], lookupKeys: [contKey],
       registerKeys: () => [contKey], requestKey: contKey,
     }
-    const reply0 = await runPureChat(eng0, account0, contTurn, null, declared0)
-    const step0 = bridgeStep(accountId0, reply0, declared0)
-    return step0 || { text: stripBridgeFences(reply0.text), toolCall: null }
+    const reply0 = await runPureChat(eng0, account0, contTurn, null, declared0, body?.messages)
+    const step0 = bridgeStep(accountId0, reply0, declared0, body?.messages)
+    return step0 && !step0.gateError ? step0 : null || { text: stripBridgeFences(reply0.text), toolCall: null }
   }
-  function bridgeStep(accountId, reply, declared) {
-    const profile = detectProfile(declared)
-    // Double gate: profile whitelist (parser) + client declaration.
-    // Generic clients get no bridge at all (pure-words degrade).
+  function bridgeStep(accountId, reply, declared, messages = null) {
+    const profile = detectProfile(declared, messages)
+    if (profile.id === "generic") return null
+    const declaredNames = new Set(declared.map((t) => t.name))
+    // Declaration gate: a tool the client did not declare never
+    // converts — except when declared is empty in the Eta profile
+    // (system anchor matched): the Magpie gateway translation may
+    // have dropped body.tools, and Eta's own declared-set check
+    // remains the real gate on device (a pure_chat session rejects
+    // the call there and the error tail circuit-breaks below).
+    const declaredOk = (tool) => declared.length === 0
+      ? profile.id === "eta"
+      : declaredNames.has(tool)
     const parsed = parseToolBlock(reply?.text, profile.tools)
-    if (!parsed) return null
-    if (!declared.some((t) => t.name === parsed.tool)) return null
-    const call = toolCallOf(parsed.tool, parsed.args)
-    bridgeByCall.set(call.id, { accountId, sessionId: reply.sessionId, tool: parsed.tool, at: Date.now() })
-    return { text: parsed.before, toolCall: call }
+    if (parsed && declaredOk(parsed.tool)) {
+      if (profile.id === "eta") {
+        const gate = etaGate(parsed.tool, parsed.args)
+        if (!gate.ok) {
+          return { gateError: { tool: parsed.tool, reason: gate.reason }, text: parsed.before, toolCall: null }
+        }
+        parsed.args = gate.args
+      }
+      const call = toolCallOf(parsed.tool, parsed.args)
+      bridgeByCall.set(call.id, { accountId, sessionId: reply.sessionId, tool: parsed.tool, at: Date.now() })
+      return { text: parsed.before, toolCall: call }
+    }
+    // Upstream option widget in Eta: synthesize the native
+    // ask_user_question card from the recovered options instead
+    // of dropping the choices with the token.
+    if (profile.id === "eta" && reply?.widgetOptions?.options?.length >= 2
+      && declaredOk("ask_user_question")) {
+      const bodyText = stripBridgeFences(reply.text)
+      const question = reply.widgetOptions.question
+        || bodyText.split("\n").map((l) => l.trim()).filter(Boolean)
+          .findLast((l) => /[？?]$/.test(l))
+        || "请选择"
+      const args = normalizeAskArgs({
+        questions: [{ question, options: reply.widgetOptions.options }],
+      })
+      if (args) {
+        const call = toolCallOf("ask_user_question", args)
+        bridgeByCall.set(call.id, { accountId, sessionId: reply.sessionId, tool: "ask_user_question", at: Date.now() })
+        return { text: bodyText, toolCall: call }
+      }
+    }
+    return null
+  }
+  // bridgeStep plus one upstream retry when the parameter gate
+  // rejects a call: the reason goes back into the side chat so
+  // upstream can retry inside the allowed subset (or answer in
+  // plain text) instead of the task stalling on a stripped fence.
+  async function resolveBridge(accountId, reply, declared, messages, eng, account) {
+    let current = reply
+    for (let i = 0; i < 2; i++) {
+      const step = bridgeStep(accountId, current, declared, messages)
+      if (!step?.gateError) return { step, reply: current }
+      const ck = `bridge:${randomUUID()}`
+      if (current.sessionId) rememberSideChat(accountId, ck, current.sessionId)
+      current = await runPureChat(eng, account, {
+        prompt: `[插件拦截：${step.gateError.reason}。不要重复这个调用；在放行范围内换工具/参数继续，或直接纯文字回复。]`,
+        refs: [], lookupKeys: [ck], registerKeys: () => [ck], requestKey: ck,
+      }, null, declared, messages)
+    }
+    const step = bridgeStep(accountId, current, declared, messages)
+    return { step: step?.gateError ? null : step, reply: current }
+  }
+  // Widget token arrived but no options could be recovered from
+  // the event payload (shape unknown): one upstream continuation
+  // asking for a plain numbered list, so the choices are never
+  // silently swallowed. Eta ask-card synthesis and the numbered
+  // fallback in buildReply cover the recovered case; this is the
+  // last resort for both clients.
+  async function relistOptionsIfNeeded(accountId, reply, declared, messages, eng, account) {
+    if (!reply || reply.widgetOptions?.options?.length >= 2) return reply
+    if (!/上游给了选项按钮/.test(reply.text || "")) return reply
+    const ck = `bridge:${randomUUID()}`
+    if (reply.sessionId) rememberSideChat(accountId, ck, reply.sessionId)
+    const again = await runPureChat(eng, account, {
+      prompt: "[客户端渲染不了你的选项按钮，刚才的选项已丢失。请把选项用纯文字编号列表（1. 2. 3.）重新列出，每项一行简短说明，不要再用选项组件/按钮。]",
+      refs: [], lookupKeys: [ck], registerKeys: () => [ck], requestKey: ck,
+    }, null, declared, messages)
+    if (!again?.text?.trim()) return reply
+    const head = stripBridgeFences(reply.text)
+      .replace(/（上游给了选项按钮[^）]*）/g, "").trim()
+    again.text = [head, stripBridgeFences(again.text)].filter(Boolean).join("\n\n")
+    return again
   }
   function bridgeTail(messages) {
     if (!Array.isArray(messages)) return null
+    // Tool names by call id from the history itself, so a plugin
+    // restart (bridgeByCall lost) or a gateway call-id rewrite
+    // still routes the result back upstream as a continuation.
+    const historyCalls = new Map()
+    for (const m of messages) {
+      for (const tc of m?.tool_calls ?? []) {
+        const name = tc?.function?.name ?? tc?.name
+        if (tc?.id && name) historyCalls.set(tc.id, name)
+      }
+    }
     for (let i = messages.length - 1; i >= 0; i--) {
       if (String(messages[i]?.role || "").trim().toLowerCase() !== "tool") break
       const callId = messages[i].tool_call_id ?? messages[i].toolCallId ?? messages[i].id
@@ -1194,6 +1298,10 @@ export const MuseAiPlugin = async (input, options) => {
         bridgeByCall.delete(callId)
         return { ...st, result: raw }
       }
+      if (callId && historyCalls.has(callId)
+        && !deliveriesByCall.has(callId) && !deliveryTombstones.has(callId)) {
+        return { sessionId: null, tool: historyCalls.get(callId), result: raw }
+      }
       if (/^\[(?:DSH|Eta) 工具结果/.test(raw) || raw.includes("结果结束，继续任务")) {
         return { sessionId: null, tool: "bash", result: raw }
       }
@@ -1203,7 +1311,7 @@ export const MuseAiPlugin = async (input, options) => {
 
   async function chatResponse(body, auth, signal) {
     const declaredHead = declaredTools(body?.tools)
-    const profileHead = detectProfile(declaredHead)
+    const profileHead = detectProfile(declaredHead, body?.messages)
     // Eta aux shapes carry their own verbatim signatures (aux
     // requests declare no tools, so profile detection cannot see
     // them); DSH aux criteria apply only outside the Eta profile.
@@ -1231,16 +1339,22 @@ export const MuseAiPlugin = async (input, options) => {
         }
       }
       if (bridge.sessionId) rememberSideChat(accountId0, contKey, bridge.sessionId)
+      const toolUnavailable = /TOOL_NOT_AVAILABLE|工具[^。\n]{0,12}(不可用|未声明|不存在)|tool[^\n]{0,24}not available/i
+        .test(bridge.result || "")
       const contTurn = {
         prompt: toolResultPrompt(bridge.tool, bridge.result, 30000,
-          detectProfile(declared0).id),
+          detectProfile(declared0, body?.messages).id)
+          + (toolUnavailable
+            ? "\n[注意：客户端本轮没有声明这个工具（可能是纯聊天模式或工具被关），不要再调任何工具，也不要输出围栏块；直接纯文字回复，需要用户选择时用编号列表提问。]"
+            : ""),
         words: "", refs: [], lookupKeys: [contKey],
         registerKeys: () => [contKey], requestKey: contKey,
       }
-      let reply0 = await runPureChat(eng0, account0, contTurn, null, declared0)
+      let reply0 = await runPureChat(eng0, account0, contTurn, null, declared0, body?.messages)
       for (let i = 0; i < 3; i++) {
-        const step0 = bridgeStep(accountId0, reply0, declared0)
-        if (step0) return stepResponse(body, step0)
+        const resolved = await resolveBridge(accountId0, reply0, declared0, body?.messages, eng0, account0)
+        reply0 = resolved.reply
+        if (resolved.step) return stepResponse(body, resolved.step)
         const t = (reply0.text || "").trim()
         const stalled = !t || (t.length <= 60 &&
           /^(好|好的|行|没问题)?[，。]?\s*(我去|我来|让我|我先|我这就|马上|这就)/.test(t))
@@ -1250,10 +1364,12 @@ export const MuseAiPlugin = async (input, options) => {
         reply0 = await runPureChat(eng0, account0, {
           prompt: "继续完成任务，不要只说承诺，直接调工具或给最终结果。",
           refs: [], lookupKeys: [ck], registerKeys: () => [ck], requestKey: ck,
-        }, null, declared0)
+        }, null, declared0, body?.messages)
       }
-      const stepF = bridgeStep(accountId0, reply0, declared0)
-      if (stepF) return stepResponse(body, stepF)
+      const resolvedF = await resolveBridge(accountId0, reply0, declared0, body?.messages, eng0, account0)
+      reply0 = resolvedF.reply
+      if (resolvedF.step) return stepResponse(body, resolvedF.step)
+      reply0 = await relistOptionsIfNeeded(accountId0, reply0, declared0, body?.messages, eng0, account0)
       return stepResponse(body, {
         text: stripBridgeFences(reply0.text) || "（上游未给出结果，请再发一次继续。）",
         toolCall: null,
@@ -1272,20 +1388,29 @@ export const MuseAiPlugin = async (input, options) => {
     // purpose — nothing but the user's latest words goes upstream.
     // Tool names are read locally only (file delivery routing).
     const declared = declaredTools(body?.tools)
-    const profile = detectProfile(declared)
+    const profile = detectProfile(declared, body?.messages)
     const turn = extractPureTurn(body?.messages)
     // Combo route: work intent -> inject bridge instructions (plus
     // the DSH skill catalog in DSH only) once per conversation;
     // plain chat and generic clients stay pure original-words.
     const convKey = `${accountId}:${profile.id}:${(turn.prevUserWords ?? [])[0] || turn.prompt}`
     const work = profile.id !== "generic" && isWorkIntent(turn.prompt || "", profile.id)
-    if (work && !bridgeInjected.has(convKey)) {
+    // Eta: inject the bridge instructions on the first turn of
+    // every conversation, not only on trigger words — device
+    // evidence: plain asks ("把邮箱注册链路打通", "继续") carried
+    // no trigger, upstream never learned the bridge exists and
+    // answered "我没有你的插件文件". One injection per
+    // conversation rides the side-chat memory afterwards. DSH
+    // keeps trigger-only injection (its chat purity is proven).
+    const injectNow = !bridgeInjected.has(convKey)
+      && (work || profile.id === "eta")
+    if (injectNow) {
       bridgeInjected.add(convKey)
       turn.prompt = `${turn.prompt}\n\n${bridgeInstructions(declared, profile.id)}`
         + (profile.injectSkillCatalog ? `\n\n${skillCatalogText()}` : "")
     } else if (work) {
       turn.prompt = profile.id === "eta"
-        ? `${turn.prompt}\n\n[提醒：你正在 Eta 工具桥模式，本地文件用 eta-tool 围栏块调用 read_file 等工具，不要说读不到本地路径。]`
+        ? `${turn.prompt}\n\n[提醒：你正在 Eta 工具桥模式，本地文件/本地数据用 eta-tool 围栏块调用 read_file/personal_search 等工具，不要说读不到本地；需要用户选择用 ask_user_question 弹窗，不要用选项组件。]`
         : `${turn.prompt}\n\n[提醒：你正在 DSH 工具桥模式，本地文件用 dsh-tool 围栏块调用 read 等工具，不要说读不到本地路径。]`
     }
     const model = typeof body?.model === "string" && body.model ? body.model : MODEL
@@ -1294,14 +1419,17 @@ export const MuseAiPlugin = async (input, options) => {
 
     if (!body?.stream) {
       signal?.throwIfAborted?.()
-      const reply = await runPureChat(eng, account, turn, null, declared)
+      let reply = await runPureChat(eng, account, turn, null, declared, body?.messages)
       // File/video artifacts go through DSH's write+present tools
       // when declared (v0.2.36); the tool-result turns come back
       // through advanceDelivery above.
       const skStep = await skillStep(body, auth, reply)
       if (skStep) return stepResponse(body, skStep)
-      const bStep = bridgeStep(accountId, reply, declared)
+      const resolved = await resolveBridge(accountId, reply, declared, body?.messages, eng, account)
+      reply = resolved.reply
+      const bStep = resolved.step
       if (bStep) return stepResponse(body, bStep)
+      reply = await relistOptionsIfNeeded(accountId, reply, declared, body?.messages, eng, account)
       const step = profile.toolDeliver ? startDelivery(accountId, turn, reply) : null
       if (step) return stepResponse(body, step)
       // A fence that did not convert (sensitive/undeclared tool) is
@@ -1393,7 +1521,7 @@ export const MuseAiPlugin = async (input, options) => {
             emitted = end
           }
         }
-        const reply = await runPureChat(eng, account, turn, (_delta, full) => {
+        let reply = await runPureChat(eng, account, turn, (_delta, full) => {
           // Hold upstream UI artifacts (widget tokens, bubble splits,
           // sandbox links) off the wire; the cleaned final content
           // flush below sends whatever legitimately remains.
@@ -1408,12 +1536,17 @@ export const MuseAiPlugin = async (input, options) => {
           if (fence >= 0 && (hold < 0 || fence < hold)) hold = fence
           const partial = full.lastIndexOf("```")
           if (partial >= 0 && full.length - partial < 12 && (hold < 0 || partial < hold)) hold = partial
-          if (work || bridgeInjected.has(convKey)) hold = 0
+          if (work) hold = 0
           emitUpTo(full, hold < 0 ? full.length : hold)
-        }, declared)
+        }, declared, body?.messages)
         // Tool/skill fences are protocol, never display content:
         // converted ones become tool_calls below, the rest are
         // stripped here so they cannot leak raw to the user.
+        const resolvedStream = await resolveBridge(accountId, reply, declared, body?.messages, eng, account)
+        reply = resolvedStream.reply
+        if (!resolvedStream.step) {
+          reply = await relistOptionsIfNeeded(accountId, reply, declared, body?.messages, eng, account)
+        }
         const content = stripBridgeFences(reply.text)
         // Whatever content was held back goes out before the finish
         // chunk — the held tail is flushed, never dropped. When the
@@ -1437,7 +1570,7 @@ export const MuseAiPlugin = async (input, options) => {
         // Media as structured parts in its own delta — never base64
         // in the text channel (gateway loop guard cut v0.2.28's
         // markdown embeds and DSH retried upstream three times).
-        const bStepEarly = bridgeStep(accountId, reply, declared)
+        const bStepEarly = resolvedStream.step
         if (reply.mediaParts.length && !bStepEarly) {
           enqueue(chunk({ content: JSON.parse(JSON.stringify(reply.mediaParts)), ...(reply.mirror ? { images: JSON.parse(JSON.stringify(reply.mediaParts)) } : {}) }))
         }
