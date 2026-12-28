@@ -3,7 +3,7 @@
 把 muse.ai 网页账号接进 Magpie 的供应商插件，适配 **DSH Go** 与 **Eta** 两个客户端（按本轮请求声明的工具 + system 标记识别：Eta 认 system 锚点「运行载体：Eta」与工具名签名，DSH 认工具名与 dsh-ui 标记；识别不了的客户端不注入任何工具目录，保持纯原话安全降级，绝不猜）。纯 JS、零依赖，走 Noise/Hatch 协议直连，**不需要浏览器、不需要 Chrome**，安卓端与桌面端行为一致。多用户多账号：每个账号各自登录、各自额度、各自对话绑定，不写死任何人的账号信息。
 
 - Provider id：`muse-ai`
-- 版本：**1.3.9**
+- 版本：**1.3.10**
 - 声明上下文：**50M**（见下「上下文声明」）
 - 模型：
   - `muse-spark` — 聊天（混合模式：聊天纯原话 / 干活走工具桥，见下）
@@ -73,7 +73,7 @@ magpie plugin add /path/to/muse-plugin
 - **停滞守卫**：上游只回空回复、复述原话或承诺句就停时，插件自动在同一旁聊续轮逼它给结果；本轮带媒体产物（图 / 视频 / 文件）时不续，避免重复生成。
 - 旧对话历史污染可能报 `Assistant stream chunk must be losslessly JSON-serializable`，新开对话可避开；新对话没有旧对话记忆，但本地工作区文件都在，重新说一句任务即可接着干。
 - `present` 的 files 参数是对象数组 `[{"path": "..."}]`，不是字符串数组。
-- 文件交付：文本 / SVG 走 write 原文 + present；二进制文件（zip 等）和视频走 write base64 + present；图片走正文内嵌（Eta 存手机，见上）。交付文件贴公开 https 下载链接，不贴 sandbox:// 死链接。
+- 文件交付：文本 / SVG 走 write 原文 + present；二进制文件（zip 等）和视频走 write base64 + present；图片走正文内嵌（Eta 存手机，见上）。交付文件不要贴 sandbox:// 死链接，也不要上传生成公开链接，插件会取回文件交付。
 - bash 只用于编译、测试、git 提交推送等明确需要的命令，不要执行删除、格式化等破坏性命令。
 
 ## Eta 客户端
