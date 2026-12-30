@@ -143,6 +143,6 @@ test("总量封顶：图片+视频合并计算，超出的不内嵌", async () =
       filename: "b.mp4" },
   ], [{ kind: "image", id: "a.jpg" }, { kind: "video", id: "b.mp4" }]);
   assert.match(text, /!\[图片\]\(data:image\/jpeg;base64,/);
-  assert.ok(!text.includes("[b.mp4](data:"), "总量超 2.4MB 的视频不内嵌");
+  assert.ok(!text.includes("[b.mp4](data:"), "总量超 4MB 的视频不内嵌");
   assert.match(text, /体积超限未内嵌/);
 });

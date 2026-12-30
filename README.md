@@ -1,14 +1,27 @@
 # magpie-muse-ai
 
-把 muse.ai 网页账号接进 Magpie 的供应商插件，适配 **DSH Go** 与 **Eta** 两个客户端（按本轮请求声明的工具 + system 标记识别：Eta 认 system 锚点「运行载体：Eta」与工具名签名，DSH 认工具名与 dsh-ui 标记；识别不了的客户端不注入任何工具目录，保持纯原话安全降级，绝不猜）。纯 JS、零依赖，走 Noise/Hatch 协议直连，**不需要浏览器、不需要 Chrome**，安卓端与桌面端行为一致。多用户多账号：每个账号各自登录、各自额度、各自对话绑定，不写死任何人的账号信息。
+把 muse.ai 网页账号接进 Magpie 的供应商插件，适配 **DSH Go**、**Eta** 与 **Operit2** 三个客户端（按本轮请求声明的工具 + system 标记识别：Eta 认 system 锚点「运行载体：Eta」与工具名签名，DSH 认工具名与 dsh-ui 标记；识别不了的客户端不注入任何工具目录，保持纯原话安全降级，绝不猜）。纯 JS、零依赖，走 Noise/Hatch 协议直连，**不需要浏览器、不需要 Chrome**，安卓端与桌面端行为一致。多用户多账号：每个账号各自登录、各自额度、各自对话绑定，不写死任何人的账号信息。
 
 - Provider id：`muse-ai`
-- 版本：**1.3.10**
+- 版本：**1.3.21**
 - 声明上下文：**50M**（见下「上下文声明」）
 - 模型：
   - `muse-spark` — 聊天（混合模式：聊天纯原话 / 干活走工具桥，见下）
   - `muse-image` / `muse-draw` — 生图（Magpie 图片生成接口；`muse-draw` 是给 Eta 的别名，见下「Eta 客户端」）
   - `muse-video` / `muse-motion` — 生视频（OpenAI Videos 形状接口；`muse-motion` 同为 Eta 别名）
+
+## 更新说明（1.3.20）
+
+- **修复 Operit2 不出图**：图片不再走 html 卡片网格（真机两张图 0.34MB+0.48MB 整段不显示、无报错），改走 Operit2 原生 Markdown 图片渲染（`![图片](data:...)`，其 MarkdownImageRenderer 原生认 data URI、上限 16MiB）；`/storage/...` 真实路径它不认（只读自己的虚拟路径），不能拿存盘路径代替。产物没取到时 Operit 也不再静默，只回文字会带说明。DSH/Eta 出图路径未改动。
+- **Operit2 上下文要手动填**：插件声明的 50M 是给 Magpie/DSH 的；Operit2 自定义 OpenAI 兼容供应商拉模型列表只读模型 id、不读上下文长度，没填就是它写死的默认 200k（压缩阈值 170k）。在 Operit2 模型设置里把「上下文长度」填 **50000**（单位是千 token）即 50M。
+
+## 更新说明（1.3.19）
+
+- **新增 Operit2 兼容**：Operit2 成为一等客户端（须在模型配置开启工具调用 API）。工具桥接通：目录只注入一次、包工具走 `use_package` 激活 → `package_proxy` 调用、工具结果喂回续跑、插件重启后凭历史工具名恢复；可用包清单与工作区布局从系统提示摘录注入，其余系统提示不发上游。`delete_file`/`switch_core` 须用户原话明确要求，名字带 magpie 的包工具不执行（防递归）。标题生成本地拦截，摘要请求不污染指纹。图片单份内嵌（1.3.20 起改原生 Markdown，见上），不再附结构化附件/镜像重复副本。
+- **修复纯聊断轮（Eta/DSH/Operit 通用）**：上游先回过程话再跑云端工具时，旧版把过程话当整轮结束，回合提前断掉只剩承诺句。现过程话不再清掉进行中的工具状态，工具没跑完不结束客户端回合；顺序式承诺句进守卫识别，流式不先把承诺句当正文发出。
+- **DSH 长回合心跳**：云端长任务等待时补心跳保活（旧版只有 Eta 有），避免长时间无字节被网关切断。
+- **Eta 兼容完善**：工具目录只注入一次（旧版每轮重发烧额度），危险工具按用户原话判定，排除会绕回本插件的递归工具；图片直写共享目录后 `show_image` 显示，成功不再贴存盘路径脚注和「没取到产物」提示（DSH/Operit 同步去掉）。
+- **产物目录统一**：图片存 Pictures/Magpie、视频存 Movies/Magpie、文件存 Download/magpie。
 
 ## 安装
 
@@ -37,7 +50,7 @@ magpie plugin add /path/to/muse-plugin
 - **只发原话**：每轮只把你最后一句原话（加图片附件）发给 muse.ai。客户端（DSH Go 等）的系统提示、工具目录、历史消息、注入的技能目录/system-reminder 一律剥掉不发，输入不随历史膨胀、不白耗额度。
 - **上游干活**：muse.ai 那侧的 Muse 在它自己的云电脑上用它自己的工具干活（查天气、生图、生视频、写文件等），和你在 Muse app 里直接聊是同一条链路。
 - **状态判结束**：插件等上游本轮状态 `completed` 且产物落稳才结束客户端回合，中间进度流式转发。不会只回一句承诺就停，也不会把一轮拆成一搭没一搭的几步。
-- **聊天轮不返回 tool_calls，工作轮走工具桥**：模型声明 `tool_call: true`（Eta 靠这个标记决定带不带工具声明；DSH 侧的差异是它可能因此把本模型当可调工具模型路由，聊天轮行为不变）。干活触发时上游输出工具围栏块，插件转成真 tool_call 在客户端本机执行，见下「组合模式」与「Eta 客户端」。
+- **聊天轮不返回 tool_calls，工作轮走工具桥**：模型声明 `tool_call: true`（Eta 靠这个标记决定带不带工具声明；DSH 侧的差异是它可能因此把本模型当可调工具模型路由，聊天轮行为不变）。干活触发时上游输出工具围栏块，插件转成真 tool_call 在客户端本机执行，见下「组合模式」与「Eta 客户端」；Operit2 同走工具桥（见下 Operit2 兼容）。
 - **产物回传**：
   - 图片内嵌回回复正文显示（单张上限 3MB，自动剥图片容器里的签名占位块，避免触发网关防循环拦截；同图双格式只留一份）。Eta 例外：图片不内嵌 base64，走结构化附件并自动存手机 Download/magpie 打开（Eta 聊天不渲染回复图片）；Eta 声明了 `generate_image`（已启用 AI 生图）时画图直接走该工具显示。
   - 文件/视频在 DSH 优先经 `write` + `present` 工具交付呈现，失败自动降级为正文下载链接；小文本文件直接代码块贴出。Eta 走正文 Markdown（见下「Eta 客户端」）。
@@ -51,7 +64,7 @@ magpie plugin add /path/to/muse-plugin
 
 ## 上下文声明（为什么是 50M）
 
-工作流在上游：真正的上下文处理在 muse.ai 旁聊侧，插件只发原话，DSH 侧声明多少都不是真实窗口。声明 50M 是为了防 DSH 误判：DSH 按历史文本估算上下文占用，图片 base64 内嵌在回复里会被算成几十万 token（真机两张图算成 686K），声明太小会提前触发压缩，压缩后指纹对不上、开新旁聊断记忆。声明 0（无限）和 1T 都被 DSH 校验打回默认 256K，50M 是真机验证能认的值。usage 报文字估算（原话+回复文字，剔除媒体 base64），「已用 token」显示是准的；上下文条仍是 DSH 自己的文本估算，不代表上游真实占用。Eta 无上下文声明上限校验，usage 估算同样回填（缺失会让 Eta 的自动压缩与上下文圆环失效）。
+工作流在上游：真正的上下文处理在 muse.ai 旁聊侧，插件只发原话，DSH 侧声明多少都不是真实窗口。声明 50M 是为了防 DSH 误判：DSH 按历史文本估算上下文占用，图片 base64 内嵌在回复里会被算成几十万 token（真机两张图算成 686K），声明太小会提前触发压缩，压缩后指纹对不上、开新旁聊断记忆。声明 0（无限）和 1T 都被 DSH 校验打回默认 256K，50M 是真机验证能认的值。Operit2 不读这个声明（自定义供应商模型列表只取 id），要在它的模型设置里手动把上下文长度填 50000（千 token），否则默认 200k、170k 就压缩。usage 报文字估算（原话+回复文字，剔除媒体 base64），「已用 token」显示是准的；上下文条仍是 DSH 自己的文本估算，不代表上游真实占用。Eta 无上下文声明上限校验，usage 估算同样回填（缺失会让 Eta 的自动压缩与上下文圆环失效）。
 
 ## 组合模式（混合模式：聊天纯原话 / 干活走工具桥）
 
@@ -66,6 +79,33 @@ magpie plugin add /path/to/muse-plugin
 - **交付守卫**：工作轮/云端轮要求上游完成时写交付标记，没标记、空回复、复读原话或只说承诺就同请求内追问续跑，不发结束信号；纯聊天不查标记。权限切换通知转续跑，沙箱报错提示改带完全权限重试。
 - **等待提示**：流式点发送即单行 reasoning「云端处理」，心跳保活，长回合不让客户端超时；工具围栏回合不等媒体宽限。
 - **DSH 里编译用 DSH 本地环境**：先确认架构（uname -m）和 JDK 版本，优先用项目脚本自带的工具选择逻辑，不要手动覆盖 AAPT2 / ZIPALIGN 等工具路径；SDK 自带工具可能是 x86 版，手机 arm 跑不了，仓库里有 aarch64 版就用仓库的。
+
+### Eta 兼容（1.3.19）
+
+同一个插件、同一个模型，DSH Go 和 Eta 都能用，互不误触：
+
+- **按请求识别客户端**：看本轮请求实际声明的工具（加系统提示标记）判断是 DSH、Eta 还是其它客户端。识别不了就不注入任何工具目录，只走纯原话聊天，绝不猜。
+- **各用各的围栏**：DSH 是 `dsh-tool`，Eta 是 `eta-tool`。错端围栏（比如 Eta 会话里冒出 dsh-tool）一律剥掉不执行；没声明过的工具也不执行。
+- **各注入各的目录**：DSH 首轮干活注入 8 个桥工具 + DSH 自带技能目录；Eta 首轮注入它本轮声明的全部手机工具（参数、必填、枚举值、一行说明，目录有体积上限、只缩说明不丢工具），不带 DSH 技能目录，Eta 技能走它自己的 skills_list / skills_read。后续每轮只带一句短提醒。
+- **会话隔离**：对话指纹按客户端分开，DSH 和 Eta 哪怕开场白一模一样也各开各的上游旁聊，不会继承对方的工具说明和记忆。DSH 旧对话绑定不变，覆盖导入不断记忆。
+- **Eta 后台请求**：标题生成本地拦截不上游；上下文压缩（tool_choice=none）不注入、不调工具，摘要请求不污染对话指纹。
+- **产物**：Eta v4.0.4 起有 `show_image` 工具，所有 agent（Eta/DSH/Operit 等）生成的图片统一存 `/storage/emulated/0/Pictures/Magpie/`、视频统一存 `/storage/emulated/0/Movies/Magpie/`、文件存 `/storage/emulated/0/Download/magpie/`，与 Magpie「产物生成到共享目录」一致，DSH/Eta 回复里不再贴存盘路径脚注（普通文件除外，给路径才找得到）。Eta 下云端生成的图片插件先直写该目录，成功就只调一次 `show_image` 以图片卡片显示在 Eta 对话里（不依赖 terminal 开关）；直写失败或 Eta 读不了直写文件时，退回 `write_file` 大块写入（一次 512KiB）再解码展示，覆盖同一路径不产生重复副本；`write_file` 没开或写入失败时再退回终端 32KB 分片。收尾不重复正文，成功不贴脚注，只有真失败才说明；画图走云端原生能力，不再强制 Eta 自己的 `generate_image`（用户明确指定 Eta 生图时才用）。旧版 Eta 或 `show_image` 被关时存图并打开查看，打开成败按命令回执如实说。视频/SVG 不能在对话里显示，存手机打开；超 2MB 的产物不走工具传输，但直写成功的仍从磁盘展示/打开并给出路径，直写也失败才明说没存上。普通文件直写落盘给路径，不再把 base64 塞进正文。DSH 的 write+present 文件交付和 dsh-ui 天气卡只在 DSH 出现，不漏到 Eta。
+- **1.3.14 修复**：工具目录改为同一对话只注入一次（旧版每轮重发整份目录烧额度），后续只带短提醒；危险/持久/个人数据工具按用户原话判定并贯穿工具续轮（旧版拿注入目录的词判定、续轮一律误拦）；目录排除会绕回本插件的 `subagent` 与 Magpie MCP 工具；参数签名带类型/嵌套键，必填与枚举先校验；围栏内含嵌套 ``` 也能解析；附件超限降级不整轮报错；交付标记最多追 2 轮、长答复无标记也放行。
+- **交付守卫（1.3.9）**：工作轮要求上游完成时写交付标记，没标记、空回复、复读原话或只说承诺就同请求内追问续跑，不发结束信号；纯聊天不查标记。权限切换通知转续跑，沙箱报错提示改带完全权限重试。
+- **1.3.17/1.3.18 修复纯聊断轮**：上游先回一句过程话（「好，我在云电脑上先…再…然后动手修。」）再跑工具时，旧版把这句已完成的过程话当成整轮结束，Eta/DSH 回合提前断掉、只剩承诺句。现过程话不再清掉进行中的工具状态，工具没跑完不结束客户端回合；顺序式承诺句也进守卫识别，流式不先把承诺句当正文发出。DSH 长云端回合也补了心跳保活（旧版只有 Eta 有，DSH 等待时长时间无字节、可能被网关切断）。
+- **等待提示**：流式点发送即单行 reasoning「云端处理中…」，心跳保活；sandbox 死链接和未闭合链接流式扣住不贴客户端。
+- **路由判断**：每轮按原话判断在哪头做（本地工具 / 云端原生能力），指定云电脑时不注入本地工具目录；天气类问题云端直接答不注入目录。
+- **会话标识**：请求带 session/conversation 标识时进指纹，防同开场白串话；重试缓存有条数和字节双上限。
+
+### Operit2 兼容（1.3.20）
+
+同一个插件、同一个模型，Operit2 里也能用（前提：Operit2 模型配置里开启工具调用 API，插件靠本轮声明的工具识别 Operit 并返回真 tool_calls；没开工具调用时只有纯聊天/生图，本地工具不会执行）：
+
+- **识别**：声明工具含 `package_proxy` + `use_package` 即判定 Operit，自定义系统提示里提到 DSH/Eta 也不会串台；没声明工具时靠包系统/工作区系统标记判定（XML 模式），只走纯原话。
+- **工具桥**：首轮干活注入本轮声明的全部工具目录（基础工具 + 文件/网页工具 + `package_proxy`）和系统提示里摘出的可用包清单与工作区布局（其余系统提示不发上游），后续只带短提醒。上游输出 `operit-tool` 围栏块，插件转真 tool_call，Operit 本机执行、结果喂回同一旁聊续跑。包工具走 `use_package` 激活 → `package_proxy(tool_name="包名:工具名", params={...})`，名字带 magpie 的包工具不执行（防绕回本插件递归）。`delete_file`/`switch_core` 须用户原话明确要求才执行。错端围栏（dsh-tool/eta-tool）剥掉不执行。
+- **会话隔离**：指纹按客户端分开，Operit 对话不继承 DSH/Eta 的工具说明和记忆。插件重启后工具结果回来也能凭历史里的工具名续跑，不丢结果。
+- **后台请求**：Operit 标题生成本地拦截不上游；摘要（压缩）请求进绑定旁聊但不污染指纹。
+- **产物**：图片走原生 Markdown data URI 内嵌显示并存 Pictures/Magpie，不贴存盘脚注、不再附结构化附件/镜像重复副本（Operit 流式解析只认字符串 content）；视频/文件存 Movies/Magpie、Download/magpie 并给路径，超限也给落盘路径。天气回复附 Operit html 状态卡。长生成有心跳保活。
 
 ### 注意事项
 
@@ -84,9 +124,9 @@ Eta 经本机 Magpie 网关接入本插件，插件按本轮声明的工具签�
 
 **工作模式**：每个 Eta 会话首轮注入工具桥说明（v1.3.0 起；此前只靠触发词，「把邮箱注册链路打通」「继续」这类原话不触发，上游会以为读不到本地文件），之后靠旁聊记忆、后续工作轮带短提醒。例外：首轮是纯生图/生视频意图且 Eta 未声明 `generate_image` 时不注入、保持纯原话（目录在之后第一个工作轮注入）；声明了 `generate_image` 时画图走工具桥。目录只含白名单工具（参数、必填、枚举、一行说明，有体积上限、只缩说明不丢工具），不带 DSH 技能目录。触发词另含本地数据词（通知/短信/本地/下载目录等）与 Eta 文件附件块。上游输出 `eta-tool` 围栏块，插件转成真 tool_call，Eta 在本机执行、结果喂回同一旁聊续跑。参数用 Eta 原生名零映射透传。技能用 Eta 自己的 `skills_list` / `skills_read` 工具按需读，插件不注入 DSH 技能目录。需要用户拍板时上游用 `ask_user_question` 弹窗（Eta 内联选择卡），不用它自己的选项按钮。
 
-**白名单+参数门控是唯一门控**：Eta 的工具默认全开、无逐次审批，所以插件只放行：干活工具 16 个（`read_file`、`write_file`、`edit_file`、`stat_file`、`list_directory`、`glob_files`、`grep_files`（字面搜索，非正则）、`read_image`、`terminal`、`terminal_job`、`web_search`、`fetch_url`、`skills_list`、`skills_read`、`skills_read_resource`、`update_task_list`）、`ask_user_question` 弹窗、`generate_image`（Eta 声明时才有，只生图、无本地数据访问）、只读本地数据（`get_current_context`、`search_apps`、`personal_search`、`read_personal_item`、`summarize_bills`、`personal_activity`、`calendar`、`alarm`、`note`、`device_info`、`memory_get`、`mind_read`、`observe_screen`）。归并工具做参数级门控：`calendar`/`alarm`/`note` 只放只读 action，`personal_search` 排除剪贴板/聊天图片/录音索引源，`personal_activity` 排除健康/定位，`device_info` 排除 setting/logcat，`observe_screen` 不带截图；被拦截的调用会把原因喂回上游重试，不会 stall。凭据读取、剪贴板读写、设备控制、写删类 action、GUI 手势、`browser_use`、`subagent`、`plugin_*`、记忆/心智写删一律不放行。注意：工具结果会进 muse.ai 旁聊历史并保留，本地数据只在用户要求或任务确实需要时读（桥说明里已写明）。要调整放行范围改 `lib/clients.mjs` 的 `ETA_TOOLS` / `etaGate` 并自行承担风险。
+**白名单+参数门控是唯一门控**：Eta 的工具默认全开、无逐次审批，所以插件只放行：干活工具 16 个（`read_file`、`write_file`、`edit_file`、`stat_file`、`list_directory`、`glob_files`、`grep_files`（字面搜索，非正则）、`read_image`、`terminal`、`terminal_job`、`web_search`、`fetch_url`、`skills_list`、`skills_read`、`skills_read_resource`、`update_task_list`）、`ask_user_question` 弹窗、`generate_image`（Eta 声明时才有，只生图、无本地数据访问）、`show_image`（Eta v4.0.4+ 声明时才有，只展示本地图片卡片）、只读本地数据（`get_current_context`、`search_apps`、`personal_search`、`read_personal_item`、`summarize_bills`、`personal_activity`、`calendar`、`alarm`、`note`、`device_info`、`memory_get`、`mind_read`、`observe_screen`）。归并工具做参数级门控：`calendar`/`alarm`/`note` 只放只读 action，`personal_search` 排除剪贴板/聊天图片/录音索引源，`personal_activity` 排除健康/定位，`device_info` 排除 setting/logcat，`observe_screen` 不带截图；被拦截的调用会把原因喂回上游重试，不会 stall。凭据读取、剪贴板读写、设备控制、写删类 action、GUI 手势、`browser_use`、`subagent`、`plugin_*`、记忆/心智写删一律不放行。注意：工具结果会进 muse.ai 旁聊历史并保留，本地数据只在用户要求或任务确实需要时读（桥说明里已写明）。要调整放行范围改 `lib/clients.mjs` 的 `ETA_TOOLS` / `etaGate` 并自行承担风险。
 
-**交付方式**：Eta 没有文件呈现工具。图片不内嵌 base64（正文只会显示替代文字、历史膨胀）：走结构化附件，并经 `terminal` 自动存到手机 Download/magpie 并打开；声明了 `generate_image` 时直接用它显示。视频给 `eta-video` 围栏 + 链接，文件给 https 链接（本地路径链接在 Eta 里点不了，插件会报绝对路径）。天气回复只给正文，不出 DSH 的 dsh-ui 卡；DSH 的 write+present 交付也不漏到 Eta。
+**交付方式**：Eta 没有文件呈现工具。图片不内嵌 base64（正文只会显示替代文字、历史膨胀）：插件把云端图存到手机 Pictures/Magpie，Eta v4.0.4+ 声明 `show_image` 时直接以图片卡片显示在对话里；旧版 Eta 存图并打开查看。画图默认走云端原生能力，`generate_image` 只在用户明确指定用 Eta 生图时调用。视频给 `eta-video` 围栏（本地政策：视频不走存手机打开路径），文件存 Download/magpie 并报绝对路径。天气回复只给正文，不出 DSH 的 dsh-ui 卡；DSH 的 write+present 交付也不漏到 Eta。
 
 **辅助请求本地拦截**：Eta 的标题生成、语音转写纠错、角色改写、上下文压缩、Mind 定向都不发上游、不建旁聊、不耗额度，本地生成并回填 usage 估算。其中压缩是本地抽取式交接摘要（摘最近若干轮原话拼成，标注为本地摘要，不是模型总结）；Mind 定向本地回空计划 JSON（不销账、不写记忆、不发起深研，信号载荷不离开设备，代价是这批信号被跳过、不参与记忆演进）。
 
